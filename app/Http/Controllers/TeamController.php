@@ -229,4 +229,58 @@ class TeamController extends Controller
 
         return response()->json(['message' => 'User removed']);
     }
+
+    public function teamOverview($teamId)
+    {
+        try {
+            $team = Team::findOrFail($teamId);
+
+            $tasks = Task::select(
+                    'id',
+                    'title',
+                    'status',
+                    'priority',
+                    'assigned_to',
+                    'created_at'
+                )
+                ->with([
+                    'assigned_to:id,first_name,last_name',
+                ])
+                ->where('team', $teamId)
+                ->where('status', '!=', 'closed')
+                ->orderByRaw("
+                    CASE priority
+                        WHEN 'critical' THEN 1
+                        WHEN 'high' THEN 2
+                        WHEN 'medium' THEN 3
+                        WHEN 'low' THEN 4
+                        ELSE 5
+                    END ASC
+                ")
+                ->orderBy('created_at', 'desc')
+                ->orderBy('id', 'desc')
+                ->get();
+
+            $tasks->transform(function ($task) {
+                $task->status_label = ucwords(str_replace('_', ' ', $task->status));
+                return $task;
+            });
+
+            $members = User::select('users.id', 'users.first_name', 'users.last_name')
+                ->join('team_members', 'team_members.user_id', '=', 'users.id')
+                ->where('team_members.team_id', $teamId)
+                ->orderBy('users.first_name')
+                ->orderBy('users.last_name')
+                ->get();
+
+            return response()->json([
+                'team'  => $team,
+                'tasks' => $tasks,
+                'members' => $members,
+            ]);
+        } catch (\Throwable $e) {
+            Log::channel('taskforge')->error('teamOverview error', ['e' => $e->getMessage()]);
+            return response()->json(['message' => 'Server error'], 500);
+        }
+    }
 }

@@ -61,6 +61,7 @@ Route::middleware([
     Route::post('/teams/{id}/members', [TeamController::class, 'addMember']);
     Route::delete('teams/{team_id}/members/{user_id}', [TeamController::class,'removeMember']);
     Route::get('/teams/my', [TeamController::class, 'myTeams']);
+    Route::get('/team-overview/{team}', [TeamController::class, 'teamOverview']);
     Route::get('/teams/{team_id}/board', [TeamController::class, 'teamBoard']);
     Route::post('/create_task', [TaskController::class, 'createTask']);
     Route::patch('/task/{task_id}', [TaskController::class, 'updateTask']);

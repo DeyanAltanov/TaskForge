@@ -230,7 +230,8 @@ class TaskController extends Controller
                 ->with([
                     'team:id,name',
                     'assigned_to:id,first_name,last_name',
-                ]);
+                ])
+                ->where('status', '!=', 'closed');
 
             if (!empty($user_id)) {
                 $tasksQuery->where('assigned_to', $user_id);
