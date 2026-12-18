@@ -8,10 +8,13 @@ class Message extends Model
 {
     protected $table = 'messages';
 
+    protected $hidden = ['image_path'];
+
     protected $fillable = [
         'conversation_id',
         'sender_id',
         'body',
+        'image_path',
         'delivered_at',
         'seen_at',
     ];

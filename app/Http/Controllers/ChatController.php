@@ -6,270 +6,292 @@ use App\Models\Conversation;
 use App\Models\ConversationParticipant;
 use App\Models\Message;
 use App\Models\User;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Validation\ValidationException;
 
 class ChatController extends Controller
 {
+    private const CONTACT_FIELDS = ['id', 'first_name', 'last_name', 'profile_picture'];
+    private const PAGE_SIZE = 50;
+
+    public function contacts(Request $request)
+    {
+        $validated = $request->validate(['q' => 'required|string|min:2|max:80']);
+        $query = $this->teammates((int) $request->user()->id);
+
+        foreach (preg_split('/\s+/u', trim($validated['q']), -1, PREG_SPLIT_NO_EMPTY) as $term) {
+            $like = '%'.str_replace(['!', '%', '_'], ['!!', '!%', '!_'], mb_strtolower($term)).'%';
+            $query->where(fn (Builder $names) => $names
+                ->whereRaw("lower(first_name) like ? escape '!'", [$like])
+                ->orWhereRaw("lower(last_name) like ? escape '!'", [$like]));
+        }
+
+        return response()->json(['users' => $query->orderBy('first_name')->orderBy('last_name')->orderBy('id')
+            ->limit(20)->get(self::CONTACT_FIELDS)]);
+    }
+
+    private function teammates(int $userId): Builder
+    {
+        $memberOf = DB::table('team_members')->select('team_id')->where('user_id', $userId);
+        $teams = DB::table('teams')->select('id')->where(function ($query) use ($memberOf, $userId) {
+            $query->where('created_by', $userId)->orWhereIn('id', $memberOf);
+        });
+
+        return User::query()->whereKeyNot($userId)->where(function (Builder $query) use ($teams) {
+            $query->whereIn('id', DB::table('team_members')->select('user_id')->whereIn('team_id', $teams))
+                ->orWhereIn('id', DB::table('teams')->select('created_by')->whereIn('id', $teams));
+        });
+    }
+
     public function dm(Request $request)
     {
-        try {
-            $me = $request->user();
+        $data = $request->validate(['user_id' => 'required|integer|min:1']);
+        $me = (int) $request->user()->id;
+        $other = (int) $data['user_id'];
 
-            $otherId = $request->input('user_id');
-            if (empty($otherId) || !is_numeric($otherId)) {
-                return response()->json(['message' => 'Invalid user_id'], 422);
-            }
-
-            $otherId = (int) $otherId;
-            if ((int)$me->id === $otherId) {
-                return response()->json(['message' => 'Cannot chat with yourself'], 422);
-            }
-
-            $otherExists = User::where('id', $otherId)->exists();
-            if (!$otherExists) {
-                return response()->json(['message' => 'User not found'], 404);
-            }
-
-            $conversationId = DB::table('conversation_participants as cp')
-                ->join('conversations as c', 'c.id', '=', 'cp.conversation_id')
-                ->where('c.type', 'dm')
-                ->whereIn('cp.user_id', [$me->id, $otherId])
-                ->groupBy('cp.conversation_id')
-                ->havingRaw('COUNT(*) = 2')
-                ->value('cp.conversation_id');
-
-            if ($conversationId) {
-                return response()->json(['conversation_id' => (int)$conversationId]);
-            }
-
-            $conv = DB::transaction(function () use ($me, $otherId): Conversation {
-                $conv = Conversation::create(['type' => 'dm']);
-
-                ConversationParticipant::create([
-                    'conversation_id' => $conv->id,
-                    'user_id' => $me->id,
-                    'last_read_at' => null,
-                ]);
-
-                ConversationParticipant::create([
-                    'conversation_id' => $conv->id,
-                    'user_id' => $otherId,
-                    'last_read_at' => null,
-                ]);
-
-                return $conv;
-            });
-
-            return response()->json(['conversation_id' => (int)$conv->id], 201);            
-        } catch (\Throwable $e) {
-            Log::channel('taskforge')->error('chat dm error', ['e' => $e->getMessage()]);
-            return response()->json(['message' => 'Server error'], 500);
+        if ($me === $other) {
+            throw ValidationException::withMessages(['user_id' => 'You cannot chat with yourself.']);
         }
+
+        [$conversation, $created] = DB::transaction(function () use ($me, $other) {
+            // Lock in a stable order so simultaneous requests for the same pair cannot create two DMs.
+            User::query()->whereKey([$me, $other])->orderBy('id')->lockForUpdate()->get(['id']);
+
+            $existing = Conversation::query()->where('type', 'dm')
+                ->whereHas('participants', fn ($q) => $q->where('user_id', $me))
+                ->whereHas('participants', fn ($q) => $q->where('user_id', $other))
+                ->has('participants', '=', 2)->oldest('id')->first();
+
+            if ($existing) {
+                return [$existing, false];
+            }
+
+            if (!$this->teammates($me)->whereKey($other)->exists()) {
+                throw ValidationException::withMessages(['user_id' => 'Choose someone from one of your teams.']);
+            }
+
+            $conversation = Conversation::create(['type' => 'dm']);
+            $conversation->participants()->createMany([['user_id' => $me], ['user_id' => $other]]);
+            return [$conversation, true];
+        }, 3);
+
+        return response()->json(['conversation_id' => $conversation->id], $created ? 201 : 200);
+    }
+
+    public function group(Request $request)
+    {
+        $data = $request->validate([
+            'title' => 'required|string|max:80',
+            'user_ids' => 'required|array|min:2|max:12',
+            'user_ids.*' => 'required|integer|min:1|distinct',
+        ]);
+        $me = (int) $request->user()->id;
+        $ids = array_map('intval', $data['user_ids']);
+
+        if ($this->teammates($me)->whereKey($ids)->count() !== count($ids)) {
+            throw ValidationException::withMessages(['user_ids' => 'Choose members of your teams.']);
+        }
+
+        $chat = DB::transaction(function () use ($me, $ids, $data) {
+            $conversation = Conversation::create(['type' => 'group', 'title' => $data['title']]);
+            $conversation->participants()->createMany(array_map(fn ($id) => ['user_id' => $id], [$me, ...$ids]));
+            return $conversation;
+        });
+
+        return response()->json(['conversation_id' => $chat->id], 201);
     }
 
     public function conversations(Request $request)
     {
-        try {
-            $me = $request->user();
+        $request->validate(['page' => 'sometimes|integer|min:1']);
+        $me = (int) $request->user()->id;
+        $recent = Conversation::query()
+            ->whereHas('participants', fn ($q) => $q->where('user_id', $me))
+            ->with(['participants.user:id,first_name,last_name,profile_picture', 'latestMessage'])
+            ->withCount(['messages as unread_count' => fn ($q) => $q
+                ->where('sender_id', '!=', $me)
+                ->where('id', '>', DB::table('conversation_participants')
+                    ->selectRaw('coalesce(last_read_message_id, 0)')
+                    ->whereColumn('conversation_id', 'conversations.id')->where('user_id', $me)->limit(1))])
+            ->orderByDesc('updated_at')->orderByDesc('id')->simplePaginate(30, ['*'], 'page', $request->integer('page', 1));
 
-            $conversations = Conversation::query()
-                ->whereHas('participants', fn($q) => $q->where('user_id', $me->id))
-                ->where('type', 'dm')
-                ->with([
-                    'participants.user:id,first_name,last_name,profile_picture',
-                    'messages' => fn($q) => $q->latest('id')->limit(1),
-                    'messages.sender:id,first_name,last_name,profile_picture',
-                ])
-                ->orderByDesc('updated_at')
-                ->limit(50)
-                ->get();
+        $unreadConversationIds = DB::table('messages as m')
+            ->join('conversation_participants as p', 'p.conversation_id', '=', 'm.conversation_id')
+            ->where('p.user_id', $me)
+            ->where('m.sender_id', '!=', $me)
+            ->whereRaw('m.id > coalesce(p.last_read_message_id, 0)')
+            ->distinct()
+            ->pluck('m.conversation_id')
+            ->map(fn ($id) => (int) $id)
+            ->values();
 
-            $out = $conversations->map(function (Conversation $c) use ($me) {
-                $other = $c->participants
-                    ->map(fn($p) => $p->user)
-                    ->first(fn($u) => $u && (string)$u->id !== (string)$me->id);
-
-                $last = $c->messages->first();
-
+        return response()->json([
+            'unread_conversation_ids' => $unreadConversationIds,
+            'conversations' => $recent->getCollection()->map(function (Conversation $chat) use ($me) {
+                $other = $chat->type === 'dm'
+                    ? $chat->participants->first(fn ($p) => (int) $p->user_id !== $me)?->user
+                    : null;
                 return [
-                    'id' => $c->id,
-                    'type' => $c->type,
-                    'other_user' => $other ? [
-                        'id' => $other->id,
-                        'first_name' => $other->first_name,
-                        'last_name' => $other->last_name,
-                        'profile_picture' => $other->profile_picture,
-                    ] : null,
-                    'last_message' => $last ? [
-                        'id' => $last->id,
-                        'body' => $last->body,
-                        'sender_id' => $last->sender_id,
-                        'created_at' => $last->created_at,
-                        'delivered_at' => $last->delivered_at,
-                        'seen_at' => $last->seen_at,
-                    ] : null,
-                    'updated_at' => $c->updated_at,
+                    'id' => $chat->id,
+                    'type' => $chat->type,
+                    'title' => $chat->title,
+                    'other_user' => $other,
+                    'unread_count' => $chat->unread_count,
+                    'last_message' => $chat->latestMessage ? $this->payload($chat->latestMessage) : null,
+                    'updated_at' => $chat->updated_at,
                 ];
-            });
-
-            return response()->json(['conversations' => $out]);
-        } catch (\Throwable $e) {
-            Log::channel('taskforge')->error('chat conversations error', ['e' => $e->getMessage()]);
-            return response()->json(['message' => 'Server error'], 500);
-        }
+            }),
+            'has_more' => $recent->hasMorePages(),
+            'has_unread' => DB::table('messages as m')->join('conversation_participants as p', 'p.conversation_id', '=', 'm.conversation_id')
+                ->where('p.user_id', $me)->where('m.sender_id', '!=', $me)
+                ->whereRaw('m.id > coalesce(p.last_read_message_id, 0)')->exists(),
+        ]);
     }
 
     public function messages(Request $request, int $conversation_id)
     {
-        try {
-            $me = $request->user();
-
-            $isParticipant = ConversationParticipant::where('conversation_id', $conversation_id)
-                ->where('user_id', $me->id)
-                ->exists();
-
-            if (!$isParticipant) {
-                return response()->json(['message' => 'Forbidden'], 403);
+        $chat = $this->participatingChat($request, $conversation_id);
+        $me = (int) $request->user()->id;
+        $data = $request->validate([
+            'before_id' => 'sometimes|integer|min:1|prohibits:after_id',
+            'after_id' => 'sometimes|integer|min:1|prohibits:before_id',
+        ]);
+        $query = $chat->messages()->with('sender:id,first_name,last_name');
+        if (isset($data['after_id'])) {
+            $query->where('id', '>', $data['after_id'])->orderBy('id');
+        } else {
+            if (isset($data['before_id'])) {
+                $query->where('id', '<', $data['before_id']);
             }
-
-            $afterId = $request->query('after_id');
-            $afterId = is_numeric($afterId) ? (int)$afterId : null;
-
-            $now = now();
-
-            $deliverQ = Message::where('conversation_id', $conversation_id)
-                ->where('sender_id', '!=', $me->id)
-                ->whereNull('delivered_at');
-
-            if ($afterId) {
-                $deliverQ->where('id', '>', $afterId);
-            }
-
-            $deliverQ->update(['delivered_at' => $now]);
-
-            $q = Message::query()
-                ->where('conversation_id', $conversation_id)
-                ->with(['sender:id,first_name,last_name,profile_picture'])
-                ->orderBy('id', 'asc');
-
-            if ($afterId) {
-                $q->where('id', '>', $afterId)->limit(200);
-            } else {
-                $q->limit(50);
-            }
-
-            $messages = $q->get()->map(fn(Message $m) => [
-                'id' => $m->id,
-                'conversation_id' => $m->conversation_id,
-                'sender_id' => $m->sender_id,
-                'body' => $m->body,
-                'created_at' => $m->created_at,
-                'delivered_at' => $m->delivered_at,
-                'seen_at' => $m->seen_at,
-                'sender' => $m->sender ? [
-                    'id' => $m->sender->id,
-                    'first_name' => $m->sender->first_name,
-                    'last_name' => $m->sender->last_name,
-                    'profile_picture' => $m->sender->profile_picture,
-                ] : null,
-            ]);
-
-            return response()->json(['messages' => $messages]);
-        } catch (\Throwable $e) {
-            Log::channel('taskforge')->error('chat messages error', ['e' => $e->getMessage()]);
-            return response()->json(['message' => 'Server error'], 500);
+            $query->orderByDesc('id');
         }
+
+        $rows = $query->limit(self::PAGE_SIZE + 1)->get();
+        $messages = $rows->take(self::PAGE_SIZE)->sortBy('id')->values();
+        if ($chat->type === 'dm') {
+            $this->markDelivered($chat, $me, $messages);
+        }
+
+        $receipts = $chat->type === 'dm' ? $chat->messages()->where('sender_id', $me)->latest('id')
+            ->limit(self::PAGE_SIZE)->get(['id', 'delivered_at', 'seen_at']) : [];
+
+        return response()->json([
+            'messages' => $messages->map(fn (Message $m) => $this->payload($m)),
+            'receipts' => $receipts,
+            'has_more' => $rows->count() > self::PAGE_SIZE,
+        ]);
+    }
+
+    private function markDelivered(Conversation $chat, int $me, Collection $messages): void
+    {
+        $incoming = $messages->filter(fn ($m) => (int) $m->sender_id !== $me && !$m->delivered_at);
+        if ($incoming->isEmpty()) {
+            return;
+        }
+        $now = now();
+        $chat->messages()->whereKey($incoming->modelKeys())->whereNull('delivered_at')->update(['delivered_at' => $now]);
+        $incoming->each(fn ($m) => $m->delivered_at = $now);
     }
 
     public function send(Request $request, int $conversation_id)
     {
-        try {
-            $me = $request->user();
-
-            $isParticipant = ConversationParticipant::where('conversation_id', $conversation_id)
-                ->where('user_id', $me->id)
-                ->exists();
-
-            if (!$isParticipant) {
-                return response()->json(['message' => 'Forbidden'], 403);
-            }
-
-            $body = (string) $request->input('body', '');
-            $body = trim($body);
-
-            if ($body === '') {
-                return response()->json(['message' => 'Empty message'], 422);
-            }
-
-            if (mb_strlen($body) > 2000) {
-                return response()->json(['message' => 'Message too long'], 422);
-            }
-
-            $msg = Message::create([
-                'conversation_id' => $conversation_id,
-                'sender_id' => $me->id,
-                'body' => $body,
-                'delivered_at' => null,
-                'seen_at' => null,
-            ]);
-
-            Conversation::where('id', $conversation_id)->update(['updated_at' => now()]);
-
-            $msg->load(['sender:id,first_name,last_name,profile_picture']);
-
-            return response()->json([
-                'message' => [
-                    'id' => $msg->id,
-                    'conversation_id' => $msg->conversation_id,
-                    'sender_id' => $msg->sender_id,
-                    'body' => $msg->body,
-                    'created_at' => $msg->created_at,
-                    'delivered_at' => $msg->delivered_at,
-                    'seen_at' => $msg->seen_at,
-                    'sender' => $msg->sender ? [
-                        'id' => $msg->sender->id,
-                        'first_name' => $msg->sender->first_name,
-                        'last_name' => $msg->sender->last_name,
-                        'profile_picture' => $msg->sender->profile_picture,
-                    ] : null,
-                ],
-            ], 201);
-        } catch (\Throwable $e) {
-            Log::channel('taskforge')->error('chat send error', ['e' => $e->getMessage()]);
-            return response()->json(['message' => 'Server error'], 500);
+        $chat = $this->participatingChat($request, $conversation_id);
+        $data = $request->validate([
+            'body' => 'nullable|string|max:2000|required_without:image',
+            'image' => 'nullable|file|mimes:jpeg,png,webp,gif|max:4096',
+        ]);
+        $body = trim($data['body'] ?? '');
+        $image = $request->file('image');
+        if ($body === '' && !$image) {
+            throw ValidationException::withMessages(['body' => 'Enter a message or attach an image.']);
         }
+
+        $path = null;
+        try {
+            if ($image) {
+                $path = $image->store('chat/'.$chat->id, 'local');
+                abort_if(!$path, 500, 'Unable to save the image.');
+            }
+            $message = DB::transaction(function () use ($chat, $request, $body, $path) {
+                $msg = $chat->messages()->create([
+                    'sender_id' => $request->user()->id,
+                    'body' => $body,
+                    'image_path' => $path,
+                ]);
+                $chat->touch();
+                return $msg;
+            });
+        } catch (\Throwable $error) {
+            if ($path) {
+                Storage::disk('local')->delete($path);
+            }
+            throw $error;
+        }
+
+        return response()->json(['message' => $this->payload($message)], 201);
     }
 
     public function seen(Request $request, int $conversation_id)
     {
-        try {
-            $me = $request->user();
+        $chat = $this->participatingChat($request, $conversation_id);
+        $me = (int) $request->user()->id;
+        $data = $request->validate(['through_id' => 'required|integer|min:1']);
+        $through = (int) $data['through_id'];
+        abort_unless($chat->messages()->whereKey($through)->exists(), 422, 'Invalid message cursor.');
 
-            $isParticipant = ConversationParticipant::where('conversation_id', $conversation_id)
-                ->where('user_id', $me->id)
-                ->exists();
-
-            if (!$isParticipant) {
-                return response()->json(['message' => 'Forbidden'], 403);
-            }
-
+        DB::transaction(function () use ($chat, $me, $through) {
             $now = now();
+            ConversationParticipant::query()->where('conversation_id', $chat->id)->where('user_id', $me)
+                ->where(fn ($q) => $q->whereNull('last_read_message_id')->orWhere('last_read_message_id', '<', $through))
+                ->update(['last_read_message_id' => $through, 'last_read_at' => $now]);
 
-            Message::where('conversation_id', $conversation_id)
-                ->where('sender_id', '!=', $me->id)
-                ->whereNull('seen_at')
-                ->update(['seen_at' => $now]);
+            if ($chat->type === 'dm') {
+                $incoming = $chat->messages()->where('sender_id', '!=', $me)->where('id', '<=', $through);
+                (clone $incoming)->whereNull('delivered_at')->update(['delivered_at' => $now]);
+                $incoming->whereNull('seen_at')->update(['seen_at' => $now]);
+            }
+        });
 
-            ConversationParticipant::where('conversation_id', $conversation_id)
-                ->where('user_id', $me->id)
-                ->update(['last_read_at' => $now]);
+        return response()->json(['ok' => true]);
+    }
 
-            return response()->json(['ok' => true]);
-        } catch (\Throwable $e) {
-            Log::channel('taskforge')->error('chat seen error', ['e' => $e->getMessage()]);
-            return response()->json(['message' => 'Server error'], 500);
-        }
+    public function image(Request $request, int $conversation_id, int $message_id)
+    {
+        $chat = $this->participatingChat($request, $conversation_id);
+        $message = $chat->messages()->findOrFail($message_id);
+        $disk = Storage::disk('local');
+        abort_unless($message->image_path && $disk->exists($message->image_path), 404);
+
+        return $disk->response($message->image_path, null, [
+            'Cache-Control' => 'private, no-store',
+            'X-Content-Type-Options' => 'nosniff',
+        ]);
+    }
+
+    private function participatingChat(Request $request, int $id): Conversation
+    {
+        return Conversation::query()->whereKey($id)
+            ->whereHas('participants', fn ($q) => $q->where('user_id', $request->user()->id))
+            ->firstOrFail();
+    }
+
+    private function payload(Message $m): array
+    {
+        return [
+            'id' => $m->id,
+            'conversation_id' => $m->conversation_id,
+            'sender_id' => $m->sender_id,
+            'body' => $m->body,
+            'sender_name' => $m->relationLoaded('sender') && $m->sender
+                ? trim($m->sender->first_name.' '.$m->sender->last_name) : null,
+            'has_image' => (bool) $m->image_path,
+            'created_at' => $m->created_at,
+            'delivered_at' => $m->delivered_at,
+            'seen_at' => $m->seen_at,
+        ];
     }
 }

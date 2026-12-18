@@ -20,6 +20,7 @@ class ConversationParticipant extends Model
         'conversation_id',
         'user_id',
         'last_read_at',
+        'last_read_message_id',
     ];
 
     public function conversation()

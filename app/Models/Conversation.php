@@ -19,11 +19,17 @@ class Conversation extends Model
 
     protected $fillable = [
         'type',
+        'title',
     ];
 
     public function participants()
     {
         return $this->hasMany(ConversationParticipant::class, 'conversation_id');
+    }
+
+    public function latestMessage()
+    {
+        return $this->hasOne(Message::class, 'conversation_id')->latestOfMany();
     }
 
     public function messages()

@@ -75,10 +75,13 @@ Route::middleware([
     Route::post('/online/ping', [OnlineStatusController::class, 'ping']);
     Route::get('/online/my-teams', [OnlineStatusController::class, 'myTeamsOnline']);
     Route::get('/chat/conversations', [ChatController::class, 'conversations']);
+    Route::get('/chat/contacts', [ChatController::class, 'contacts']);
+    Route::post('/chat/groups', [ChatController::class, 'group']);
+    Route::get('/chat/conversations/{conversation_id}/messages/{message_id}/image', [ChatController::class, 'image'])->whereNumber(['conversation_id', 'message_id']);
     Route::post('/chat/dm', [ChatController::class, 'dm']);
-    Route::get('/chat/conversations/{conversation_id}/messages', [ChatController::class, 'messages']);
-    Route::post('/chat/conversations/{conversation_id}/messages', [ChatController::class, 'send']);
-    Route::post('/chat/conversations/{conversation_id}/seen', [ChatController::class, 'seen']);
+    Route::get('/chat/conversations/{conversation_id}/messages', [ChatController::class, 'messages'])->whereNumber('conversation_id');
+    Route::post('/chat/conversations/{conversation_id}/messages', [ChatController::class, 'send'])->whereNumber('conversation_id');
+    Route::post('/chat/conversations/{conversation_id}/seen', [ChatController::class, 'seen'])->whereNumber('conversation_id');
     Route::post('/logout', function (Request $request) {
         Auth::guard('web')->logout();
         $request->session()->invalidate();
